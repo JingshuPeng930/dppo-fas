@@ -54,6 +54,8 @@ class RobomimicPlacementWrapper(gym.Wrapper):
         half_width=0.025,
         max_episode_steps=None,
         shaping_scale=1.0,
+        potential_coef=0.0,
+        potential_gamma=0.999,
         **kwargs,
     ):
         super().__init__(env)
@@ -65,6 +67,11 @@ class RobomimicPlacementWrapper(gym.Wrapper):
         self.half_width = float(half_width)
         self.max_episode_steps = max_episode_steps
         self.shaping_scale = float(shaping_scale)
+        # potential-based shaping (Ng et al. 1999): r += coef * (gamma * Phi(s') - Phi(s)); leaves the optimal policy
+        # unchanged, so it cannot be "hacked" by holding a grasp. Phi = reach + 0.5 * grasp + lift progress (Lift only).
+        self.potential_coef = float(potential_coef)
+        self.potential_gamma = float(potential_gamma)
+        self._phi = 0.0
 
         self.rs_env = _find_robosuite_env(env)
         sampler = self.rs_env.placement_initializer
@@ -104,13 +111,20 @@ class RobomimicPlacementWrapper(gym.Wrapper):
             cond = int(self.rng.choice(self.n_conditions, p=self.probs))
         self._apply_condition(cond)
         self._reset_episode_stats()
-        return self.env.reset(**kwargs)
+        obs = self.env.reset(**kwargs)
+        self._phi = None  # set on the first step: the cube is still dropping onto the table right after reset
+        return obs
 
     def step(self, action):
         obs, reward, done, info = self.env.step(action)
         success_now = self._check_success()
         if self.shaping_scale != 1.0 and not success_now:
             reward = reward * self.shaping_scale
+        if self.potential_coef > 0:
+            phi = self._potential()
+            if self._phi is not None:
+                reward = reward + self.potential_coef * (self.potential_gamma * phi - self._phi)
+            self._phi = phi
         self.ep_return += reward
         self.ep_len += 1
         if success_now:
@@ -133,6 +147,19 @@ class RobomimicPlacementWrapper(gym.Wrapper):
             return bool(self.rs_env._check_success())
         except Exception:
             return False
+
+    def _potential(self):
+        """Lift progress potential in [0, 2.5]: 1 - tanh(10 * gripper-cube distance) + 0.5 * grasp + lift height
+        progress (0 at rest, 1 at robosuite's success height of table + 4 cm)."""
+        e = self.rs_env
+        cube = e.sim.data.body_xpos[e.cube_body_id]
+        grip = e.sim.data.site_xpos[e.robots[0].eef_site_id]
+        reach = 1.0 - np.tanh(10.0 * np.linalg.norm(grip - cube))
+        grasp = float(e._check_grasp(gripper=e.robots[0].gripper, object_geoms=e.cube))
+        table_z = e.model.mujoco_arena.table_offset[2]
+        rest_z = table_z + 0.022  # cube centre at rest (robosuite Lift cube half-size is 2.0-2.2 cm)
+        lift = np.clip((cube[2] - rest_z) / (table_z + 0.04 - rest_z), 0.0, 1.0)
+        return reach + 0.5 * grasp + float(lift)
 
     def _reset_episode_stats(self):
         self.ep_return = 0.0

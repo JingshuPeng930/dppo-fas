@@ -1,6 +1,6 @@
 #!/bin/bash
 # RQ2 ablation on Lift: train one setting, then evaluate its final checkpoint on its own train grid.
-#   bash scripts/fas/run_lift_rq2.sh <width_cm: 5|10|15> <sampler: uniform|fas|fasp|sgs|sgsup|sgsdown|ffloor> <reward: sparse|dense|dsucc> <seed> [gpu] [n_itr]
+#   bash scripts/fas/run_lift_rq2.sh <width_cm: 5|10|15> <sampler: uniform|fas|fasp|sgs|sgsup|sgsdown|ffloor> <reward: sparse|dense|dsucc|pbrs> <seed> [gpu] [n_itr]
 # Grid: 5 x 5 bin centres linspace(-W, W, 5), half width W/4 (contiguous). Logs: ~/project/dppo-fas-runs/logs/rq2/
 set -e
 W=$1; S=$2; R=$3; SEED=$4; GPU=${5:-0}; NITR=${6:-40}
@@ -26,7 +26,8 @@ ROV=()
 case $R in
   sparse) RS=false ;;
   dense)  RS=true ;;                                   # raw robosuite staged reward (reward-hacked in our runs)
-  dsucc)  RS=true; ROV=(++env.wrappers.robomimic_placement.shaping_scale=0.1) ;;   # success-dominant dense reward
+  dsucc)  RS=true; ROV=(++env.wrappers.robomimic_placement.shaping_scale=0.1) ;;   # success-dominant dense reward (too weak)
+  pbrs)   RS=false; ROV=(++env.wrappers.robomimic_placement.potential_coef=20.0 ++env.wrappers.robomimic_placement.potential_gamma=0.999) ;;  # sparse + potential-based shaping
   *) echo "reward $R"; exit 1 ;;
 esac
 TAG=w${W}_${S}_${R}_i${NITR}
