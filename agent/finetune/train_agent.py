@@ -48,6 +48,7 @@ class TrainAgent:
             max_episode_steps=cfg.env.max_episode_steps,
             wrappers=cfg.env.get("wrappers", None),
             robomimic_env_cfg_path=cfg.get("robomimic_env_cfg_path", None),
+            reward_shaping=cfg.env.get("reward_shaping", False),  # robomimic: dense staged reward
             shape_meta=cfg.get("shape_meta", None),
             use_image_obs=cfg.env.get("use_image_obs", False),
             render=cfg.env.get("render", False),

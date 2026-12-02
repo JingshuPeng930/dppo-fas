@@ -58,6 +58,8 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
             stall_floor=fas_cfg.get("stall_floor", 0.25),
             stall_warmup=fas_cfg.get("stall_warmup", 40),
             stall_init=fas_cfg.get("stall_init", 10),
+            succ_min=fas_cfg.get("succ_min", 0.05),
+            succ_floor=fas_cfg.get("succ_floor", 0.01),
         )
         self.fas_update_from = set(fas_cfg.get("update_from", ["eval", "train"]))
         assert self.fas_update_from <= {"eval", "train"}, self.fas_update_from
@@ -131,6 +133,7 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
                         float(np.asarray(info["fas_ep_return"]).reshape(-1)[-1]),
                         int(np.asarray(info["fas_ep_len"]).reshape(-1)[-1]),
                         bool(np.asarray(info["fas_ep_terminated"]).reshape(-1)[-1]),
+                        float(np.asarray(info.get("fas_ep_success", np.nan)).reshape(-1)[-1]),
                     )
                 )
 
@@ -149,6 +152,7 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
                         np.array([ret]), np.array([term]), self.success_criterion,
                         self.success_return_threshold, ep_len=np.array([length]),
                         min_steps=self.success_min_steps,
+                        env_success=np.array([float(np.asarray(info.get("fas_ep_success", np.nan)).reshape(-1)[-1])]),
                     )[0]
                     steps = self._traj_buf[i]
                     if term and self.traj_drop_last > 0:
@@ -187,10 +191,10 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
         if len(self._episodes) == 0:
             log.info(f"FAS [{source}]: no finished episodes this iteration")
             return
-        cond, ret, length, term = map(np.array, zip(*self._episodes))
+        cond, ret, length, term, env_succ = map(np.array, zip(*self._episodes))
         success = episode_success(
             ret, term, self.success_criterion, self.success_return_threshold,
-            ep_len=length, min_steps=self.success_min_steps,
+            ep_len=length, min_steps=self.success_min_steps, env_success=env_succ,
         ).astype(float)
 
         if source in self.fas_update_from:

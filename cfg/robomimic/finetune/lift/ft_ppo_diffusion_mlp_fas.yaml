@@ -38,8 +38,7 @@ fas:
   update_from: [eval, train]
   eval_schedule_len: 4      # each env finishes 4 episodes (4 x 300 steps) per iteration
   success:
-    criterion: return       # sparse reward: return >= 1 <=> task success at some step
-    return_threshold: 1.0
+    criterion: env_success  # task success check fired at some step (independent of reward shaping)
 
 wandb:
   project: dppo-fas-robomimic-${env_name}

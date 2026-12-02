@@ -14,8 +14,7 @@ seed: 1000          # different from training seeds
 eval_grid: train
 n_episodes_per_condition: 20
 success:
-  criterion: return       # sparse reward: return >= 1 <=> task success at some step
-  return_threshold: 1.0
+  criterion: env_success  # task success check fired at some step (independent of reward shaping)
 
 env:
   n_envs: 50

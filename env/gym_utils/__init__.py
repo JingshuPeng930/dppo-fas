@@ -152,6 +152,8 @@ def make_async(
             with open(robomimic_env_cfg_path, "r") as f:
                 env_meta = json.load(f)
             env_meta["reward_shaping"] = reward_shaping
+            # robomimic builds the env from env_meta["env_kwargs"]; the top-level key alone is ignored
+            env_meta["env_kwargs"]["reward_shaping"] = reward_shaping
             env = EnvUtils.create_env_from_metadata(
                 env_meta=env_meta,
                 render=render,

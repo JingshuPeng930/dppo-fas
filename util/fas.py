@@ -23,6 +23,9 @@ with the per-bin weight w_c chosen by `score` (all share the EMA estimates and t
              after stall_warmup updates (g = 1 before): FAS gated by *cumulative* progress, s_c^init = mean
              failure over the first stall_init updates. Bins whose failure has not dropped by stall_margin since
              the start of training (likely unlearnable within the budget) are down-weighted (post hoc, RQ2).
+  failure_floor : (s_c + delta)^alpha * clip((1 - s_c) / succ_min, succ_floor, 1)  -- FAS gated by a success
+             floor (RQ2): bins the policy (almost) never solves, which give ~zero advantage under sparse reward,
+             keep only succ_floor of their failure weight.
   value    : (v_c / max v + delta)^alpha,  v_c = EMA of the positive value loss mean_t max(A_t, 0) of the
              bin's train steps (PLR score, Jiang et al. ICML 2021), updated by update_value(); same power
              form and beta-mix as FAS so only the signal (value error vs failure) differs.
@@ -86,9 +89,9 @@ class ConditionSpace:
         return out
 
 
-SCORES = ("failure", "frontier", "progress", "value", "failure_progress", "failure_stall")
+SCORES = ("failure", "frontier", "progress", "value", "failure_progress", "failure_stall", "failure_floor")
 _FLOAT_PARAMS = ("alpha", "beta", "delta", "ema_rate", "target", "kappa", "temperature", "eps", "ema_slow", "lp_floor",
-                 "stall_margin", "stall_floor", "stall_warmup", "stall_init")
+                 "stall_margin", "stall_floor", "stall_warmup", "stall_init", "succ_min", "succ_floor")
 
 
 class FailureAwareSampler:
@@ -113,6 +116,8 @@ class FailureAwareSampler:
         stall_floor: float = 0.25,
         stall_warmup: int = 40,
         stall_init: int = 10,
+        succ_min: float = 0.05,
+        succ_floor: float = 0.01,
     ):
         assert n_bins > 0
         assert 0.0 <= beta <= 1.0, "beta must be in [0, 1]"
@@ -137,6 +142,8 @@ class FailureAwareSampler:
         self.stall_floor = float(stall_floor)
         self.stall_warmup = float(stall_warmup)
         self.stall_init = float(stall_init)
+        self.succ_min = float(succ_min)
+        self.succ_floor = float(succ_floor)
         self.n_updates = 0
         self.init_fail = np.zeros(n_bins)  # failures / episodes over the first stall_init updates
         self.init_n = np.zeros(n_bins)
@@ -175,6 +182,12 @@ class FailureAwareSampler:
             self.init_n += counts
         self.n_updates += 1
         return batch_fail
+
+    def success_gate(self) -> np.ndarray:
+        """g_c = clip(q_c / succ_min, succ_floor, 1), q_c = 1 - s_c: bins whose EMA success is below succ_min
+        (no successes -> ~zero advantage under sparse reward) are scaled down towards succ_floor."""
+        q = 1.0 - self.scores
+        return np.clip(q / self.succ_min, self.succ_floor, 1.0)
 
     def stall_gate(self) -> np.ndarray:
         if self.n_updates < self.stall_warmup:
@@ -216,6 +229,8 @@ class FailureAwareSampler:
             lp = np.abs(self.scores - self.scores_slow)
             lp = lp / lp.max() if lp.max() > 0 else np.zeros_like(lp)
             return np.power(self.scores + self.delta, self.alpha) * (lp + self.lp_floor)
+        if self.score == "failure_floor":
+            return np.power(self.scores + self.delta, self.alpha) * self.success_gate()
         if self.score == "failure_stall":
             return np.power(self.scores + self.delta, self.alpha) * self.stall_gate()
         if self.score == "value":
@@ -264,7 +279,7 @@ def condition_wrapper_name(wrappers_cfg) -> str:
 
 
 def episode_success(ep_return, terminated, criterion="survive", return_threshold=None,
-                    ep_len=None, min_steps=None):
+                    ep_len=None, min_steps=None, env_success=None):
     """Binary success for locomotion tasks (no native success signal).
 
     survive            -- reached the time limit without falling (hopper / walker2d)
@@ -272,11 +287,20 @@ def episode_success(ep_return, terminated, criterion="survive", return_threshold
                           (ep_len >= min_steps, or reached the time limit)
     return             -- episode return >= return_threshold (halfcheetah never terminates)
     survive_and_return -- both
+    env_success        -- the task's own success check fired at some step (robomimic placement wrapper:
+                          fas_ep_success); independent of the reward, so it works with dense shaping
     """
     ep_return = np.asarray(ep_return, dtype=float)
     terminated = np.asarray(terminated, dtype=bool)
     if criterion == "survive":
         return ~terminated
+    if criterion == "env_success":
+        if env_success is None:
+            raise ValueError("criterion 'env_success' needs env_success (fas_ep_success from the env wrapper)")
+        env_success = np.asarray(env_success, dtype=float)
+        if np.isnan(env_success).any():
+            raise ValueError("criterion 'env_success' but the env wrapper did not report fas_ep_success")
+        return env_success > 0.5
     if criterion == "survive_steps":
         if ep_len is None or min_steps is None:
             raise ValueError("criterion 'survive_steps' needs ep_len and min_steps")

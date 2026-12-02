@@ -87,12 +87,13 @@ class EvalDiffusionDisturbanceAgent(EvalAgent):
                         float(np.asarray(info["fas_ep_return"]).reshape(-1)[-1]),
                         int(np.asarray(info["fas_ep_len"]).reshape(-1)[-1]),
                         bool(np.asarray(info["fas_ep_terminated"]).reshape(-1)[-1]),
+                        float(np.asarray(info.get("fas_ep_success", np.nan)).reshape(-1)[-1]),
                     )
                     episodes.append(ep)
                     n_done[i] += 1
                     if self.save_success_trajs and episode_success(
                         np.array([ep[1]]), np.array([ep[3]]), self.success_criterion, self.success_return_threshold,
-                        ep_len=np.array([ep[2]]), min_steps=self.success_min_steps,
+                        ep_len=np.array([ep[2]]), min_steps=self.success_min_steps, env_success=np.array([ep[4]]),
                     )[0]:
                         steps = bufs[i][: -self.traj_drop_last] if ep[3] and self.traj_drop_last > 0 else bufs[i]
                         if steps:
@@ -102,10 +103,10 @@ class EvalDiffusionDisturbanceAgent(EvalAgent):
         if len(episodes) < len(queue):
             log.warning(f"Only {len(episodes)}/{len(queue)} episodes finished")
 
-        cond, ret, length, term = map(np.array, zip(*episodes))
+        cond, ret, length, term, env_succ = map(np.array, zip(*episodes))
         success = episode_success(
             ret, term, self.success_criterion, self.success_return_threshold,
-            ep_len=length, min_steps=self.success_min_steps,
+            ep_len=length, min_steps=self.success_min_steps, env_success=env_succ,
         )
         count = np.bincount(cond, minlength=C)
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -155,7 +156,7 @@ class EvalDiffusionDisturbanceAgent(EvalAgent):
                 cond=np.concatenate([np.full(len(st), c) for c, *_, st in saved]).astype(np.int16),
                 ep=np.concatenate([np.full(len(st), k) for k, (*_, st) in enumerate(saved)]).astype(np.int32),
                 itr=np.int32(0),
-                episodes=np.array([(k, c, r, l, t) for k, (c, r, l, t, _) in enumerate(saved)], dtype=np.float64),
+                episodes=np.array([(k, c, r, l, t) for k, (c, r, l, t, *_) in enumerate(saved)], dtype=np.float64),
             )
             log.info(f"saved {len(saved)} successful episodes to {d}")
 
