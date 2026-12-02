@@ -1,0 +1,32 @@
+# Evaluate a Transport policy on the fixed grid of cube start-position bins (same grid as training).
+# Pretrained:  python script/run.py --config-dir=cfg/robomimic/eval/transport --config-name=eval_diffusion_mlp_placement
+# Fine-tuned:  ... base_policy_path=<run>/checkpoint/state_<itr>.pt ft_denoising_steps=10
+defaults:
+  - eval_diffusion_mlp
+  - _self_
+
+_target_: agent.eval.eval_diffusion_disturbance_agent.EvalDiffusionDisturbanceAgent
+name: ${env_name}_eval_placement_${eval_grid}_ta${horizon_steps}_td${denoising_steps}_tdf${ft_denoising_steps}
+logdir: ${oc.env:DPPO_LOG_DIR}/robomimic-eval-placement/${name}/${now:%Y-%m-%d}_${now:%H-%M-%S-%f}_${seed}
+base_policy_path: ${oc.env:DPPO_LOG_DIR}/robomimic-pretrain/transport/transport_pre_diffusion_mlp_ta8_td20/2024-07-08_11-18-59/checkpoint/state_8000.pt
+seed: 1000          # different from training seeds
+
+eval_grid: train
+n_episodes_per_condition: 20
+success:
+  criterion: env_success  # task success check fired at some step (independent of reward shaping)
+
+env:
+  n_envs: 50
+  wrappers:
+    robomimic_placement:
+      max_episode_steps: ${env.max_episode_steps}
+      # bins C = start-bin x offset (carries lid + payload) x target-bin x offset (carries the trash) [m] along each
+      # table, each +- half_width (demos: +-0.5 cm). 5 x 5 = 25 bins over +-10 cm.
+      samplers: [start_binObjectSampler]
+      target_samplers: [target_binObjectSampler]
+      condition_space:
+        object_dx: [-0.10, -0.05, 0.0, 0.05, 0.10]
+        target_dx: [-0.10, -0.05, 0.0, 0.05, 0.10]
+      half_width: 0.005
+      target_half_width: 0.005

@@ -1,0 +1,49 @@
+# DPPO + Failure-Aware Sampling over Can start-position bins.
+# Inherits every DPPO hyperparameter from ft_ppo_diffusion_mlp.yaml (upstream Can config).
+# Run:  python script/run.py --config-dir=cfg/robomimic/finetune/can --config-name=ft_ppo_diffusion_mlp_fas
+defaults:
+  - ft_ppo_diffusion_mlp
+  - _self_
+
+_target_: agent.finetune.train_ppo_diffusion_fas_agent.TrainPPODiffusionFASAgent
+method: fas
+name: ${env_name}_ppo_diffusion_mlp_${method}_a${fas.alpha}_b${fas.beta}_ta${horizon_steps}_td${denoising_steps}_tdf${ft_denoising_steps}
+
+env:
+  wrappers:
+    robomimic_placement:
+      max_episode_steps: ${env.max_episode_steps}
+      # bins C = can start-position windows inside the start bin (the env places the can, which is then moved to a
+      # uniform position in the window): centre offsets [m] from the bin centre, each +- half_width; x std of
+      # the noise on the robot's initial joint positions [rad] (default 0.02). 3 x 3 x 3 = 27 bins.
+      samplers: [CollisionObjectSampler]
+      teleport_object: Can
+      condition_space:
+        object_dx: [-0.09, 0.0, 0.09]
+        object_dy: [-0.13, 0.0, 0.13]
+        init_noise: [0.02, 0.15, 0.3]
+      half_width: 0.045
+
+fas:
+  alpha: 3.0
+  beta: 0.9
+  delta: 0.05
+  ema_rate: 0.3
+  init_score: 0.5
+  score: failure_progress   # FAS + LP gate (fasp1 settings)
+  lp_floor: 0.25
+  ema_slow: 0.1
+  target: 0.66
+  kappa: 5.0
+  temperature: 2.0
+  eps: 1.0e-8
+  save_success_trajs: false
+  traj_drop_last: 0
+  update_from: [eval, train]
+  eval_schedule_len: 4      # each env finishes 4 episodes (4 x 300 steps) per iteration
+  success:
+    criterion: env_success  # task success check fired at some step (independent of reward shaping)
+
+wandb:
+  project: dppo-fas-robomimic-${env_name}
+  run: ${now:%H-%M-%S}_${name}_${seed}

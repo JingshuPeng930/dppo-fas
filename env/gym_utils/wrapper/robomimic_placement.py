@@ -11,10 +11,22 @@ At every reset one condition bin c is chosen, in priority order:
   3. a sample from the probability vector set by set_condition_probs (FAS / uniform)
 
 Supported condition parameters:
-  object_dx, object_dy -- centre [m] of the object's initial x / y window, relative to the
-                          sampler's reference position (the table centre for Lift). The window is
-                          centre +- half_width. Missing parameters default to 0.
-Rotation (yaw) is left as robosuite samples it.
+  object_dx, object_dy -- offset [m] of the object's initial x / y window from the nominal window centre of the
+                          samplers in `samplers` (Lift: the cube; Can: the can's bin; Square: the square nut;
+                          Transport: the start bin, which carries the lid and payload). The window is centre +- half_width.
+  target_dx, target_dy -- same for the samplers in `target_samplers` (Transport: the target bin, which carries the
+                          trash), window centre +- target_half_width.
+  object_friction      -- multiplier on the sliding friction of the `friction_object`'s geoms. Default 1. (MuJoCo
+                          uses the max of the two geoms' friction, so lowering only the object's has little effect.)
+  object_mass          -- multiplier on the mass of the `friction_object`'s body (Can: heavier cans slip out of
+                          the grasp more often). Default 1.
+  init_noise           -- std [rad] of the Gaussian noise on the robot's initial joint positions (robosuite
+                          initialization_noise; robomimic default 0.02). Missing = keep the env's setting.
+Missing parameters default to 0 (friction: 1). Rotation (yaw) is left as robosuite samples it.
+`samplers` / `target_samplers` name sub-samplers of a SequentialCompositeSampler; None = the top-level sampler (Lift).
+
+Potential-based shaping (potential_coef > 0) uses a task progress potential Phi (see _potential): reach + grasp +
+lift for Lift; reach + grasp + lift + carry-to-target for Can / Square; payload / trash delivery progress for Transport.
 
 Reward is passed through unchanged (sparse when reward_shaping is false), except that with reward_shaping on,
 shaping_scale < 1 scales the non-success (reach / grasp) part of robosuite's staged reward. Success steps keep
@@ -31,7 +43,7 @@ import numpy as np
 
 from util.fas import ConditionSpace
 
-SUPPORTED_PARAMS = ("object_dx", "object_dy")
+SUPPORTED_PARAMS = ("object_dx", "object_dy", "target_dx", "target_dy", "object_friction", "object_mass", "init_noise")
 
 
 def _find_robosuite_env(env):
@@ -52,6 +64,11 @@ class RobomimicPlacementWrapper(gym.Wrapper):
         env,
         condition_space,
         half_width=0.025,
+        samplers=None,
+        target_samplers=None,
+        target_half_width=0.005,
+        teleport_object=None,
+        friction_object=None,
         max_episode_steps=None,
         shaping_scale=1.0,
         potential_coef=0.0,
@@ -74,9 +91,33 @@ class RobomimicPlacementWrapper(gym.Wrapper):
         self._phi = 0.0
 
         self.rs_env = _find_robosuite_env(env)
-        sampler = self.rs_env.placement_initializer
-        self.nominal_x_range = tuple(sampler.x_range)
-        self.nominal_y_range = tuple(sampler.y_range)
+        self.task = type(self.rs_env).__name__
+        self.target_half_width = float(target_half_width)
+
+        def resolve(names):
+            pi = self.rs_env.placement_initializer
+            if names is None:
+                return [pi]
+            return [pi.samplers[n] for n in names]
+
+        # (sampler, nominal window centre) per group; offsets are applied around the nominal centre
+        self.obj_samplers = [(sm, (np.mean(sm.x_range), np.mean(sm.y_range))) for sm in resolve(samplers)]
+        self.tgt_samplers = [(sm, (np.mean(sm.x_range), np.mean(sm.y_range))) for sm in resolve(target_samplers)] \
+            if target_samplers else []
+        self._d0 = {}
+        # Can: the bin sampler also places the (later removed) distractor objects, so a small window makes placement
+        # fail. With teleport_object set, the env places objects as usual and the named object is then moved to a
+        # uniform position inside the condition's window (same z and orientation).
+        self.teleport_object = teleport_object
+        self._teleport_window = None
+        self.friction_geom_ids = []
+        if friction_object is not None:
+            e = self.rs_env
+            obj = [o for o in e.objects if o.name == friction_object][0]
+            self.friction_geom_ids = [e.sim.model.geom_name2id(g) for g in obj.contact_geoms]
+            self.nominal_friction = np.array(e.sim.model.geom_friction[self.friction_geom_ids, 0], copy=True)
+            self.mass_body_id = e.sim.model.body_name2id(obj.root_body)
+            self.nominal_mass = float(e.sim.model.body_mass[self.mass_body_id])
 
         self.rng = np.random.default_rng()
         self.probs = np.full(self.n_conditions, 1.0 / self.n_conditions)
@@ -112,6 +153,8 @@ class RobomimicPlacementWrapper(gym.Wrapper):
         self._apply_condition(cond)
         self._reset_episode_stats()
         obs = self.env.reset(**kwargs)
+        if self.teleport_object is not None:
+            obs = self._teleport()
         self._phi = None  # set on the first step: the cube is still dropping onto the table right after reset
         return obs
 
@@ -142,6 +185,18 @@ class RobomimicPlacementWrapper(gym.Wrapper):
         return obs, reward, done, info
 
     # ----------------------------------------------------------- internals
+    def _teleport(self):
+        e = self.rs_env
+        obj = [o for o in e.objects if o.name == self.teleport_object][0]
+        x0, x1, y0, y1 = self._teleport_window
+        qpos = np.array(e.sim.data.get_joint_qpos(obj.joints[0]), copy=True)
+        qpos[0], qpos[1] = self.rng.uniform(x0, x1), self.rng.uniform(y0, y1)
+        e.sim.data.set_joint_qpos(obj.joints[0], qpos)
+        e.sim.forward()
+        # rebuild the observation from the moved state (robomimic env -> lowdim wrapper)
+        inner = self.env  # RobomimicLowdimWrapper
+        return inner.get_observation(inner.env.get_observation())
+
     def _check_success(self):
         try:
             return bool(self.rs_env._check_success())
@@ -149,19 +204,71 @@ class RobomimicPlacementWrapper(gym.Wrapper):
             return False
 
     def _potential(self):
-        """Lift progress potential in [0, 2.5]: 1 - tanh(10 * gripper-cube distance) + 0.5 * grasp + lift height
-        progress (0 at rest, 1 at robosuite's success height of table + 4 cm)."""
+        """Task progress potential (roughly in [0, 2.5]); shaping uses coef * (gamma * Phi(s') - Phi(s))."""
+        return {"Lift": self._phi_lift, "PickPlaceCan": self._phi_can, "NutAssemblySquare": self._phi_square,
+                "TwoArmTransport": self._phi_transport}[self.task]()
+
+    def _grip(self, robot=0):
+        e = self.rs_env
+        return e.sim.data.site_xpos[e.robots[robot].eef_site_id]
+
+    def _progress(self, key, d):
+        """1 - d / d0, with d0 the distance at the first step of the episode (clipped to [0, 1])."""
+        if key not in self._d0:
+            self._d0[key] = max(float(d), 1e-3)
+        return float(np.clip(1.0 - d / self._d0[key], 0.0, 1.0))
+
+    def _phi_lift(self):
+        """reach + 0.5 * grasp + lift progress (0 at rest, 1 at robosuite's success height of table + 4 cm)."""
         e = self.rs_env
         cube = e.sim.data.body_xpos[e.cube_body_id]
-        grip = e.sim.data.site_xpos[e.robots[0].eef_site_id]
-        reach = 1.0 - np.tanh(10.0 * np.linalg.norm(grip - cube))
+        reach = 1.0 - np.tanh(10.0 * np.linalg.norm(self._grip() - cube))
         grasp = float(e._check_grasp(gripper=e.robots[0].gripper, object_geoms=e.cube))
         table_z = e.model.mujoco_arena.table_offset[2]
         rest_z = table_z + 0.022  # cube centre at rest (robosuite Lift cube half-size is 2.0-2.2 cm)
         lift = np.clip((cube[2] - rest_z) / (table_z + 0.04 - rest_z), 0.0, 1.0)
         return reach + 0.5 * grasp + float(lift)
 
+    def _phi_can(self):
+        """reach can + 0.5 * grasp + 0.5 * lift (up to 10 cm) + carry progress of the can towards its target slot."""
+        e = self.rs_env
+        obj = e.objects[e.object_id]
+        pos = e.sim.data.body_xpos[e.obj_body_id[obj.name]]
+        reach = 1.0 - np.tanh(10.0 * np.linalg.norm(self._grip() - pos))
+        grasp = float(e._check_grasp(gripper=e.robots[0].gripper, object_geoms=obj.contact_geoms))
+        if "can_z0" not in self._d0:
+            self._d0["can_z0"] = float(pos[2])
+        lift = float(np.clip((pos[2] - self._d0["can_z0"]) / 0.10, 0.0, 1.0))
+        target = e.target_bin_placements[e.object_id]
+        carry = self._progress("can_xy", np.linalg.norm(pos[:2] - target[:2]))
+        return reach + 0.5 * grasp + 0.5 * lift + carry
+
+    def _phi_square(self):
+        """reach nut handle + 0.5 * grasp + 0.5 * lift (up to 5 cm) + carry progress of the nut towards the square peg."""
+        e = self.rs_env
+        nut = [n for n in e.nuts if "Square" in n.name][0]
+        pos = e.sim.data.body_xpos[e.obj_body_id[nut.name]]
+        handle = e.sim.data.site_xpos[e.sim.model.site_name2id(nut.important_sites["handle"])]
+        reach = 1.0 - np.tanh(10.0 * np.linalg.norm(self._grip() - handle))
+        grasp = float(e._check_grasp(gripper=e.robots[0].gripper, object_geoms=nut.contact_geoms))
+        if "nut_z0" not in self._d0:
+            self._d0["nut_z0"] = float(pos[2])
+        lift = float(np.clip((pos[2] - self._d0["nut_z0"]) / 0.05, 0.0, 1.0))
+        peg = e.sim.data.body_xpos[e.peg1_body_id]
+        carry = self._progress("nut_xy", np.linalg.norm(pos[:2] - peg[:2]))
+        return reach + 0.5 * grasp + 0.5 * lift + carry
+
+    def _phi_transport(self):
+        """1.5 * payload-to-target-bin progress + 1.0 * trash-to-trash-bin progress (3D distances)."""
+        e = self.rs_env
+        objs = e.transport.objects
+        xpos = lambda name: e.sim.data.body_xpos[e.sim.model.body_name2id(objs[name].root_body)]
+        payload = self._progress("payload", np.linalg.norm(xpos("payload") - xpos("target_bin")))
+        trash = self._progress("trash", np.linalg.norm(xpos("trash") - xpos("trash_bin")))
+        return 1.5 * payload + 1.0 * trash
+
     def _reset_episode_stats(self):
+        self._d0 = {}
         self.ep_return = 0.0
         self.ep_len = 0
         self.ep_success = False
@@ -170,7 +277,21 @@ class RobomimicPlacementWrapper(gym.Wrapper):
     def _apply_condition(self, cond):
         self.condition = int(cond)
         p = self.space.params(self.condition)
-        dx, dy, h = p.get("object_dx", 0.0), p.get("object_dy", 0.0), self.half_width
-        sampler = self.rs_env.placement_initializer
-        sampler.x_range = [dx - h, dx + h]
-        sampler.y_range = [dy - h, dy + h]
+        if "init_noise" in p:
+            for robot in self.rs_env.robots:
+                robot.initialization_noise["magnitude"] = float(p["init_noise"])
+        if self.friction_geom_ids:
+            self.rs_env.sim.model.geom_friction[self.friction_geom_ids, 0] = \
+                self.nominal_friction * p.get("object_friction", 1.0)
+            self.rs_env.sim.model.body_mass[self.mass_body_id] = self.nominal_mass * p.get("object_mass", 1.0)
+        for group, kx, ky, h in ((self.obj_samplers, "object_dx", "object_dy", self.half_width),
+                                 (self.tgt_samplers, "target_dx", "target_dy", self.target_half_width)):
+            dx, dy = p.get(kx, 0.0), p.get(ky, 0.0)
+            for sm, (cx, cy) in group:
+                if self.teleport_object is not None and group is self.obj_samplers:
+                    ref = np.asarray(sm.reference_pos)
+                    self._teleport_window = (ref[0] + cx + dx - h, ref[0] + cx + dx + h,
+                                             ref[1] + cy + dy - h, ref[1] + cy + dy + h)
+                    continue
+                sm.x_range = [cx + dx - h, cx + dx + h]
+                sm.y_range = [cy + dy - h, cy + dy + h]
