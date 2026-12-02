@@ -36,7 +36,7 @@ LOGS=~/project/dppo-fas-runs/logs/rq2; mkdir -p $LOGS
 RUNDIR=$DPPO_LOG_DIR/robomimic-rq2/$TAG/seed$SEED
 CUDA_VISIBLE_DEVICES=$GPU python script/run.py --config-dir=cfg/robomimic/finetune/lift --config-name=ft_ppo_diffusion_mlp_fas \
   logdir=$RUNDIR method=$TAG seed=$SEED "${WB[@]}" train.n_train_itr=$NITR ++env.reward_shaping=$RS "${SOV[@]}" "${GRID[@]}" \
-  > $LOGS/${TAG}_s${SEED}.log 2>&1
+  > $LOGS/${TAG}_s${SEED}.log 2>&1 || echo "train exited with $? (continuing to eval if a checkpoint exists)" >> $LOGS/${TAG}_s${SEED}.log
 CK=$(ls $RUNDIR/checkpoint/state_*.pt | sort -V | tail -1)
 CUDA_VISIBLE_DEVICES=$GPU python script/run.py --config-dir=cfg/robomimic/eval/lift --config-name=eval_diffusion_mlp_placement \
   base_policy_path=$CK ft_denoising_steps=10 eval_grid=$TAG logdir=$RUNDIR/eval_train "${GRID[@]}" \
