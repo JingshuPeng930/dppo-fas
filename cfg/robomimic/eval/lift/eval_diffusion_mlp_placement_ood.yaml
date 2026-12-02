@@ -1,0 +1,13 @@
+# Held-out Lift grid: cube start windows centred at +-15 cm. The 3 x 3 product includes the
+# in-distribution centre (0, 0); the OOD summary uses the 8 other bins.
+defaults:
+  - eval_diffusion_mlp_placement
+  - _self_
+
+eval_grid: ood
+env:
+  wrappers:
+    robomimic_placement:
+      condition_space:
+        object_dx: [-0.15, 0.0, 0.15]
+        object_dy: [-0.15, 0.0, 0.15]

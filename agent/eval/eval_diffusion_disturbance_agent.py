@@ -23,7 +23,7 @@ import torch
 from omegaconf import OmegaConf
 
 from agent.eval.eval_agent import EvalAgent
-from util.fas import ConditionSpace, episode_success
+from util.fas import ConditionSpace, condition_wrapper_name, episode_success
 from util.timer import Timer
 
 log = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 class EvalDiffusionDisturbanceAgent(EvalAgent):
     def __init__(self, cfg):
         super().__init__(cfg)
-        dist_cfg = OmegaConf.to_container(cfg.env.wrappers.mujoco_disturbance, resolve=True)
+        dist_cfg = OmegaConf.to_container(cfg.env.wrappers[condition_wrapper_name(cfg.env.wrappers)], resolve=True)
         self.cond_space = ConditionSpace(dist_cfg["condition_space"])
         self.n_conditions = len(self.cond_space)
         self.n_per_cond = cfg.n_episodes_per_condition

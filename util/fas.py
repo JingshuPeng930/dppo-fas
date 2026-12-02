@@ -253,6 +253,16 @@ class FailureAwareSampler:
                 setattr(self, k, float(d[k]))
 
 
+CONDITION_WRAPPERS = ("mujoco_disturbance", "robomimic_placement")
+
+
+def condition_wrapper_name(wrappers_cfg) -> str:
+    """Name of the condition-bin env wrapper in cfg.env.wrappers (gym disturbances or robomimic placement)."""
+    names = [n for n in CONDITION_WRAPPERS if n in wrappers_cfg]
+    assert len(names) == 1, f"FAS needs exactly one of {CONDITION_WRAPPERS} in env.wrappers, got {names}"
+    return names[0]
+
+
 def episode_success(ep_return, terminated, criterion="survive", return_threshold=None,
                     ep_len=None, min_steps=None):
     """Binary success for locomotion tasks (no native success signal).

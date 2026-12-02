@@ -11,7 +11,7 @@ Per iteration:
   * finished episodes (cond, return, terminated) are turned into binary success and
     used to update the EMA failure score s_c (Eq. 1) from the sources in fas.update_from
 
-Requires the `mujoco_disturbance` env wrapper.
+Requires the `mujoco_disturbance` (gym) or `robomimic_placement` (robomimic) env wrapper.
 """
 
 import os
@@ -24,7 +24,7 @@ import wandb
 from omegaconf import OmegaConf
 
 from agent.finetune.train_ppo_diffusion_agent import TrainPPODiffusionAgent
-from util.fas import ConditionSpace, FailureAwareSampler, episode_success
+from util.fas import ConditionSpace, FailureAwareSampler, condition_wrapper_name, episode_success
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +32,8 @@ log = logging.getLogger(__name__)
 class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
     def __init__(self, cfg):
         super().__init__(cfg)
-        assert "mujoco_disturbance" in cfg.env.wrappers, "FAS needs env.wrappers.mujoco_disturbance"
-        dist_cfg = OmegaConf.to_container(cfg.env.wrappers.mujoco_disturbance, resolve=True)
+        wrapper_name = condition_wrapper_name(cfg.env.wrappers)
+        dist_cfg = OmegaConf.to_container(cfg.env.wrappers[wrapper_name], resolve=True)
         self.cond_space = ConditionSpace(dist_cfg["condition_space"])
         self.n_conditions = len(self.cond_space)
         n_env_side = [r[0] for r in self.venv.call_sync("get_num_conditions")]
