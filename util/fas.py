@@ -14,6 +14,8 @@ with the per-bin weight w_c chosen by `score` (all share the EMA estimates and t
   frontier : (K(q_c) + eps)^(1/T),  K(q) = (q+eps)^(kappa t) (1-q+eps)^(kappa (1-t)),  q_c = 1 - s_c
              Success Guided Sampling (SGS, Zhang et al. CoRL 2026, Eq. 1-2): a Beta kernel peaked
              at target success t. softmax(log(K+eps)/T) == (K+eps)^(1/T) normalized; beta=1 is SGS.
+             Optional curriculum: t moves linearly from `target` to `target_end` over `target_anneal`
+             sampler updates (e.g. 0.9 -> 0.4: start from near-solved conditions, success-first).
   progress : (LP_c / max LP + delta)^alpha,  LP_c = |s_c - s_c^slow|  -- absolute learning
              progress (TSCL / ALP-GMM), fast EMA (ema_rate) minus slow EMA (ema_slow).
   failure_progress : (s_c + delta)^alpha * (LP_c / max LP + lp_floor)  -- FAS gated by learnability:
@@ -91,7 +93,8 @@ class ConditionSpace:
 
 SCORES = ("failure", "frontier", "progress", "value", "failure_progress", "failure_stall", "failure_floor")
 _FLOAT_PARAMS = ("alpha", "beta", "delta", "ema_rate", "target", "kappa", "temperature", "eps", "ema_slow", "lp_floor",
-                 "stall_margin", "stall_floor", "stall_warmup", "stall_init", "succ_min", "succ_floor")
+                 "stall_margin", "stall_floor", "stall_warmup", "stall_init", "succ_min", "succ_floor",
+                 "target_end", "target_anneal")
 
 
 class FailureAwareSampler:
@@ -118,6 +121,8 @@ class FailureAwareSampler:
         stall_init: int = 10,
         succ_min: float = 0.05,
         succ_floor: float = 0.01,
+        target_end: Optional[float] = None,
+        target_anneal: float = 0.0,
     ):
         assert n_bins > 0
         assert 0.0 <= beta <= 1.0, "beta must be in [0, 1]"
@@ -144,6 +149,10 @@ class FailureAwareSampler:
         self.stall_init = float(stall_init)
         self.succ_min = float(succ_min)
         self.succ_floor = float(succ_floor)
+        # frontier curriculum: target success t moves linearly from `target` to `target_end` over `target_anneal`
+        # sampler updates (None / 0 = fixed target, plain SGS)
+        self.target_end = float(target if target_end is None else target_end)
+        self.target_anneal = float(target_anneal)
         self.n_updates = 0
         self.init_fail = np.zeros(n_bins)  # failures / episodes over the first stall_init updates
         self.init_n = np.zeros(n_bins)
@@ -182,6 +191,13 @@ class FailureAwareSampler:
             self.init_n += counts
         self.n_updates += 1
         return batch_fail
+
+    def current_target(self) -> float:
+        """Frontier target success; annealed from target to target_end when target_anneal > 0."""
+        if self.target_anneal <= 0:
+            return self.target
+        frac = min(1.0, self.n_updates / self.target_anneal)
+        return self.target + (self.target_end - self.target) * frac
 
     def success_gate(self) -> np.ndarray:
         """g_c = clip(q_c / succ_min, succ_floor, 1), q_c = 1 - s_c: bins whose EMA success is below succ_min
@@ -222,8 +238,9 @@ class FailureAwareSampler:
             return np.power(self.scores + self.delta, self.alpha)
         if self.score == "frontier":
             q = 1.0 - self.scores  # estimated success rate
-            k = np.power(q + self.eps, self.kappa * self.target) * np.power(
-                1.0 - q + self.eps, self.kappa * (1.0 - self.target))
+            t = self.current_target()
+            k = np.power(q + self.eps, self.kappa * t) * np.power(
+                1.0 - q + self.eps, self.kappa * (1.0 - t))
             return np.power(k + self.eps, 1.0 / self.temperature)
         if self.score == "failure_progress":
             lp = np.abs(self.scores - self.scores_slow)

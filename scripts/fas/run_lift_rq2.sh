@@ -1,6 +1,6 @@
 #!/bin/bash
 # RQ2 ablation on Lift: train one setting, then evaluate its final checkpoint on its own train grid.
-#   bash scripts/fas/run_lift_rq2.sh <width_cm: 5|10|15> <sampler: uniform|fas|fasp|sgs|ffloor> <reward: sparse|dense> <seed> [gpu] [n_itr]
+#   bash scripts/fas/run_lift_rq2.sh <width_cm: 5|10|15> <sampler: uniform|fas|fasp|sgs|sgsup|sgsdown|ffloor> <reward: sparse|dense> <seed> [gpu] [n_itr]
 # Grid: 5 x 5 bin centres linspace(-W, W, 5), half width W/4 (contiguous). Logs: ~/project/dppo-fas-runs/logs/rq2/
 set -e
 W=$1; S=$2; R=$3; SEED=$4; GPU=${5:-0}; NITR=${6:-40}
@@ -17,14 +17,16 @@ case $S in
   fas)     SOV=(fas.score=failure fas.alpha=3.0 fas.beta=0.9) ;;
   fasp)    SOV=(fas.score=failure_progress fas.alpha=3.0 fas.beta=0.9 ++fas.lp_floor=0.25) ;;
   sgs)     SOV=(fas.score=frontier fas.beta=1.0) ;;
+  sgsup)   SOV=(fas.score=frontier fas.beta=1.0 fas.target=0.9 ++fas.target_end=0.4 ++fas.target_anneal=$NITR) ;;   # success-first curriculum
+  sgsdown) SOV=(fas.score=frontier fas.beta=1.0 fas.target=0.4 ++fas.target_end=0.9 ++fas.target_anneal=$NITR) ;; # failure-first control
   ffloor)  SOV=(fas.score=failure_floor fas.alpha=3.0 fas.beta=0.9 ++fas.succ_min=0.05 ++fas.succ_floor=0.01) ;;
   *) echo "sampler $S"; exit 1 ;;
 esac
 case $R in sparse) RS=false ;; dense) RS=true ;; *) echo "reward $R"; exit 1 ;; esac
 TAG=w${W}_${S}_${R}_i${NITR}
-# wandb (set WANDB=0 to disable); entity = the account logged in on this machine
+# wandb (set WANDB=0 to disable); entity defaults to the group account (override with DPPO_WANDB_ENTITY)
 if [ "${WANDB:-1}" = "1" ]; then
-  export WANDB_MODE=online DPPO_WANDB_ENTITY=${DPPO_WANDB_ENTITY:-$(python -c "import wandb; print(wandb.Api().default_entity)" 2>/dev/null | tail -1)}
+  export WANDB_MODE=online DPPO_WANDB_ENTITY=${DPPO_WANDB_ENTITY:-binghong0727-carnegie-mellon-university}
   WB=(wandb.project=dppo-fas-robomimic-lift "wandb.run=${TAG}_s${SEED}")
 else
   WB=(wandb=null)

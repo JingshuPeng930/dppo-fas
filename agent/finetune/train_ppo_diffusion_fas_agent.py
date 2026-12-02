@@ -60,6 +60,8 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
             stall_init=fas_cfg.get("stall_init", 10),
             succ_min=fas_cfg.get("succ_min", 0.05),
             succ_floor=fas_cfg.get("succ_floor", 0.01),
+            target_end=fas_cfg.get("target_end", None),
+            target_anneal=fas_cfg.get("target_anneal", 0.0),
         )
         self.fas_update_from = set(fas_cfg.get("update_from", ["eval", "train"]))
         assert self.fas_update_from <= {"eval", "train"}, self.fas_update_from
@@ -219,6 +221,7 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
             "fas/prob_max": float(p.max()),
             "fas/prob_min": float(p.min()),
             "fas/prob_entropy_normalized": float(entropy),
+            "fas/frontier_target": float(self.sampler.current_target()),
         }
         for name in self.cond_space.names:
             for v, s in self.cond_space.marginal(batch_succ, name).items():
