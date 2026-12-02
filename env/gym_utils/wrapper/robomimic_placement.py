@@ -16,7 +16,9 @@ Supported condition parameters:
                           centre +- half_width. Missing parameters default to 0.
 Rotation (yaw) is left as robosuite samples it.
 
-Reward is passed through unchanged (sparse when reward_shaping is false). Episode outcome is
+Reward is passed through unchanged (sparse when reward_shaping is false), except that with reward_shaping on,
+shaping_scale < 1 scales the non-success (reach / grasp) part of robosuite's staged reward. Success steps keep
+reward 1, so holding a grasp can never out-earn lifting (avoids the reward hacking seen with the raw staged reward). Episode outcome is
 reported in the same info keys as mujoco_disturbance, so the FAS agent and evaluation agent work
 unchanged:
   per step:      fas_cond
@@ -51,6 +53,7 @@ class RobomimicPlacementWrapper(gym.Wrapper):
         condition_space,
         half_width=0.025,
         max_episode_steps=None,
+        shaping_scale=1.0,
         **kwargs,
     ):
         super().__init__(env)
@@ -61,6 +64,7 @@ class RobomimicPlacementWrapper(gym.Wrapper):
         self.n_conditions = len(self.space)
         self.half_width = float(half_width)
         self.max_episode_steps = max_episode_steps
+        self.shaping_scale = float(shaping_scale)
 
         self.rs_env = _find_robosuite_env(env)
         sampler = self.rs_env.placement_initializer
@@ -104,9 +108,12 @@ class RobomimicPlacementWrapper(gym.Wrapper):
 
     def step(self, action):
         obs, reward, done, info = self.env.step(action)
+        success_now = self._check_success()
+        if self.shaping_scale != 1.0 and not success_now:
+            reward = reward * self.shaping_scale
         self.ep_return += reward
         self.ep_len += 1
-        if not self.ep_success and self._check_success():
+        if success_now:
             self.ep_success = True
         info["fas_cond"] = self.condition
 
