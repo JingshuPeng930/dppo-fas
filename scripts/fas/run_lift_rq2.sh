@@ -1,0 +1,34 @@
+#!/bin/bash
+# RQ2 ablation on Lift: train one setting, then evaluate its final checkpoint on its own train grid.
+#   bash scripts/fas/run_lift_rq2.sh <width_cm: 5|10|15> <sampler: uniform|fas|sgs|ffloor> <reward: sparse|dense> <seed> [gpu] [n_itr]
+# Grid: 5 x 5 bin centres linspace(-W, W, 5), half width W/4 (contiguous). Logs: ~/project/dppo-fas-runs/logs/rq2/
+set -e
+W=$1; S=$2; R=$3; SEED=$4; GPU=${5:-0}; NITR=${6:-40}
+REPO=$(cd "$(dirname "$0")/../.." && pwd); cd "$REPO"
+source scripts/fas/robomimic_env.sh
+case $W in
+  5)  C="[-0.05,-0.025,0.0,0.025,0.05]";  HW=0.0125 ;;
+  10) C="[-0.10,-0.05,0.0,0.05,0.10]";    HW=0.025 ;;
+  15) C="[-0.15,-0.075,0.0,0.075,0.15]";  HW=0.0375 ;;
+  *) echo "width $W"; exit 1 ;;
+esac
+case $S in
+  uniform) SOV=(fas.beta=0.0) ;;
+  fas)     SOV=(fas.score=failure fas.alpha=3.0 fas.beta=0.9) ;;
+  sgs)     SOV=(fas.score=frontier fas.beta=1.0) ;;
+  ffloor)  SOV=(fas.score=failure_floor fas.alpha=3.0 fas.beta=0.9 ++fas.succ_min=0.05 ++fas.succ_floor=0.01) ;;
+  *) echo "sampler $S"; exit 1 ;;
+esac
+case $R in sparse) RS=false ;; dense) RS=true ;; *) echo "reward $R"; exit 1 ;; esac
+TAG=w${W}_${S}_${R}
+GRID=("env.wrappers.robomimic_placement.condition_space.object_dx=$C" "env.wrappers.robomimic_placement.condition_space.object_dy=$C" "env.wrappers.robomimic_placement.half_width=$HW")
+LOGS=~/project/dppo-fas-runs/logs/rq2; mkdir -p $LOGS
+RUNDIR=$DPPO_LOG_DIR/robomimic-rq2/$TAG/seed$SEED
+CUDA_VISIBLE_DEVICES=$GPU python script/run.py --config-dir=cfg/robomimic/finetune/lift --config-name=ft_ppo_diffusion_mlp_fas \
+  logdir=$RUNDIR method=$TAG seed=$SEED wandb=null train.n_train_itr=$NITR ++env.reward_shaping=$RS "${SOV[@]}" "${GRID[@]}" \
+  > $LOGS/${TAG}_s${SEED}.log 2>&1
+CK=$(ls $RUNDIR/checkpoint/state_*.pt | sort -V | tail -1)
+CUDA_VISIBLE_DEVICES=$GPU python script/run.py --config-dir=cfg/robomimic/eval/lift --config-name=eval_diffusion_mlp_placement \
+  base_policy_path=$CK ft_denoising_steps=10 eval_grid=$TAG logdir=$RUNDIR/eval_train "${GRID[@]}" \
+  > $LOGS/${TAG}_s${SEED}_eval.log 2>&1
+echo "done $TAG seed $SEED"
