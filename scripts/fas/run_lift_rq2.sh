@@ -1,6 +1,6 @@
 #!/bin/bash
 # RQ2 ablation on Lift: train one setting, then evaluate its final checkpoint on its own train grid.
-#   bash scripts/fas/run_lift_rq2.sh <width_cm: 5|10|15> <sampler: uniform|fas|sgs|ffloor> <reward: sparse|dense> <seed> [gpu] [n_itr]
+#   bash scripts/fas/run_lift_rq2.sh <width_cm: 5|10|15> <sampler: uniform|fas|fasp|sgs|ffloor> <reward: sparse|dense> <seed> [gpu] [n_itr]
 # Grid: 5 x 5 bin centres linspace(-W, W, 5), half width W/4 (contiguous). Logs: ~/project/dppo-fas-runs/logs/rq2/
 set -e
 W=$1; S=$2; R=$3; SEED=$4; GPU=${5:-0}; NITR=${6:-40}
@@ -15,17 +15,25 @@ esac
 case $S in
   uniform) SOV=(fas.beta=0.0) ;;
   fas)     SOV=(fas.score=failure fas.alpha=3.0 fas.beta=0.9) ;;
+  fasp)    SOV=(fas.score=failure_progress fas.alpha=3.0 fas.beta=0.9 ++fas.lp_floor=0.25) ;;
   sgs)     SOV=(fas.score=frontier fas.beta=1.0) ;;
   ffloor)  SOV=(fas.score=failure_floor fas.alpha=3.0 fas.beta=0.9 ++fas.succ_min=0.05 ++fas.succ_floor=0.01) ;;
   *) echo "sampler $S"; exit 1 ;;
 esac
 case $R in sparse) RS=false ;; dense) RS=true ;; *) echo "reward $R"; exit 1 ;; esac
-TAG=w${W}_${S}_${R}
+TAG=w${W}_${S}_${R}_i${NITR}
+# wandb (set WANDB=0 to disable); entity = the account logged in on this machine
+if [ "${WANDB:-1}" = "1" ]; then
+  export WANDB_MODE=online DPPO_WANDB_ENTITY=${DPPO_WANDB_ENTITY:-$(python -c "import wandb; print(wandb.Api().default_entity)" 2>/dev/null | tail -1)}
+  WB=(wandb.project=dppo-fas-robomimic-lift "wandb.run=${TAG}_s${SEED}")
+else
+  WB=(wandb=null)
+fi
 GRID=("env.wrappers.robomimic_placement.condition_space.object_dx=$C" "env.wrappers.robomimic_placement.condition_space.object_dy=$C" "env.wrappers.robomimic_placement.half_width=$HW")
 LOGS=~/project/dppo-fas-runs/logs/rq2; mkdir -p $LOGS
 RUNDIR=$DPPO_LOG_DIR/robomimic-rq2/$TAG/seed$SEED
 CUDA_VISIBLE_DEVICES=$GPU python script/run.py --config-dir=cfg/robomimic/finetune/lift --config-name=ft_ppo_diffusion_mlp_fas \
-  logdir=$RUNDIR method=$TAG seed=$SEED wandb=null train.n_train_itr=$NITR ++env.reward_shaping=$RS "${SOV[@]}" "${GRID[@]}" \
+  logdir=$RUNDIR method=$TAG seed=$SEED "${WB[@]}" train.n_train_itr=$NITR ++env.reward_shaping=$RS "${SOV[@]}" "${GRID[@]}" \
   > $LOGS/${TAG}_s${SEED}.log 2>&1
 CK=$(ls $RUNDIR/checkpoint/state_*.pt | sort -V | tail -1)
 CUDA_VISIBLE_DEVICES=$GPU python script/run.py --config-dir=cfg/robomimic/eval/lift --config-name=eval_diffusion_mlp_placement \
