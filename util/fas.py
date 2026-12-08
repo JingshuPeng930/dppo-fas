@@ -10,7 +10,7 @@ wrapper (inside env subprocesses) and by the training agent (main process).
     p(c) = beta * w_c / sum_j w_j + (1 - beta) / |C|
 
 with the per-bin weight w_c chosen by `score` (all share the EMA estimates and the beta-mix):
-  failure  : (s_c + delta)^alpha                      -- FAS, s_c = EMA failure rate
+  failure  : (s_c + delta)^alpha                      -- FAS, s_c = EMA failure severity (binary rate by default)
   frontier : (K(q_c) + eps)^(1/T),  K(q) = (q+eps)^(kappa t) (1-q+eps)^(kappa (1-t)),  q_c = 1 - s_c
              Success Guided Sampling (SGS, Zhang et al. CoRL 2026, Eq. 1-2): a Beta kernel peaked
              at target success t. softmax(log(K+eps)/T) == (K+eps)^(1/T) normalized; beta=1 is SGS.
@@ -163,19 +163,29 @@ class FailureAwareSampler:
         self.n_observed = np.zeros(n_bins, dtype=np.int64)  # cumulative episodes per bin
 
     # ------------------------------------------------------------------ update
-    def update(self, cond_ids: Sequence[int], successes: Sequence[bool]) -> np.ndarray:
+    def update(self, cond_ids: Sequence[int], successes: Optional[Sequence[bool]] = None,
+               *, failures: Optional[Sequence[float]] = None) -> np.ndarray:
         """Update EMA scores from a batch of finished episodes.
 
-        Returns the batch failure rate per bin (nan for bins without data).
+        Supply either binary successes (legacy API) or failure severities in [0, 1].
+        Returns mean batch severity per bin (nan for bins without data).
         """
         cond_ids = np.asarray(cond_ids, dtype=np.int64).reshape(-1)
-        successes = np.asarray(successes, dtype=float).reshape(-1)
-        assert cond_ids.shape == successes.shape
+        if (successes is None) == (failures is None):
+            raise ValueError("Supply exactly one of successes or failures")
+        failures = (1.0 - np.asarray(successes, dtype=float) if failures is None
+                    else np.asarray(failures, dtype=float)).reshape(-1)
+        if cond_ids.shape != failures.shape:
+            raise ValueError("cond_ids and episode outcomes must have the same shape")
+        if not np.all(np.isfinite(failures) & (failures >= 0) & (failures <= 1)):
+            raise ValueError("Failure severities must be finite and in [0, 1]")
+        if np.any((cond_ids < 0) | (cond_ids >= self.n_bins)):
+            raise ValueError("Condition IDs must be within the condition space")
         batch_fail = np.full(self.n_bins, np.nan)
         if cond_ids.size == 0:
             return batch_fail
         counts = np.bincount(cond_ids, minlength=self.n_bins)
-        fails = np.bincount(cond_ids, weights=1.0 - successes, minlength=self.n_bins)
+        fails = np.bincount(cond_ids, weights=failures, minlength=self.n_bins)
         seen = counts > 0
         batch_fail[seen] = fails[seen] / counts[seen]
         first = seen & (self.n_observed == 0)
@@ -329,3 +339,38 @@ def episode_success(ep_return, terminated, criterion="survive", return_threshold
     if criterion == "survive_and_return":
         return (~terminated) & (ep_return >= return_threshold)
     raise ValueError(f"Unknown success criterion '{criterion}'")
+
+
+FAILURE_METRICS = ("binary", "survival_shortfall", "return_shortfall")
+
+
+def episode_failure(successes, ep_return, ep_len, metric="binary", horizon=None,
+                    return_target=None, return_scale=None):
+    """Per-episode sampling severity, independent of the binary evaluation criterion.
+
+    survival_shortfall = clip(1 - episode length / horizon, 0, 1)
+    return_shortfall   = clip((return_target - raw episode return) / return_scale, 0, 1)
+    Targets and scales are fixed configuration values, never fitted to the batch.
+    """
+    if metric not in FAILURE_METRICS:
+        raise ValueError(f"failure metric must be one of {FAILURE_METRICS}, got {metric!r}")
+    if metric == "binary":
+        values = np.asarray(successes, dtype=float)
+        if not np.all(np.isfinite(values) & ((values == 0) | (values == 1))):
+            raise ValueError("Binary failure needs binary successes")
+        return 1.0 - values
+    if metric == "survival_shortfall":
+        if horizon is None or not np.isfinite(horizon) or horizon <= 0:
+            raise ValueError("survival_shortfall needs a finite horizon > 0")
+        values = np.asarray(ep_len, dtype=float)
+        if not np.all(np.isfinite(values) & (values >= 0)):
+            raise ValueError("Episode lengths must be finite and nonnegative")
+        return np.clip(1.0 - values / horizon, 0.0, 1.0)
+    if return_target is None or not np.isfinite(return_target):
+        raise ValueError("return_shortfall needs a finite return_target")
+    if return_scale is None or not np.isfinite(return_scale) or return_scale <= 0:
+        raise ValueError("return_shortfall needs a finite return_scale > 0")
+    values = np.asarray(ep_return, dtype=float)
+    if not np.all(np.isfinite(values)):
+        raise ValueError("Episode returns must be finite")
+    return np.clip((return_target - values) / return_scale, 0.0, 1.0)

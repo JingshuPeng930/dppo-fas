@@ -72,6 +72,57 @@ Pushes happen with probability 0.01 per step and last 5 steps.
 - At train iterations, the stochastic policy samples bins from p(c).
 - Both kinds of episode update s_c by default (`fas.update_from`).
 
+### Failure metrics
+
+`fas.failure.metric` selects the per-episode signal averaged into the sampler's EMA.
+It is separate from `fas.score`, which transforms that EMA into sampling weights.
+All existing configs default to `binary`, preserving the previous sampling behavior.
+
+| Metric | Per-episode severity in [0, 1] | Parameters |
+|---|---|---|
+| `binary` | 1 − binary success | Existing `fas.success` criterion |
+| `survival_shortfall` | clip(1 − episode length / horizon, 0, 1) | `fas.failure.horizon` > 0, in environment steps |
+| `return_shortfall` | clip((return_target − episode return) / return_scale, 0, 1) | Finite `return_target`, positive `return_scale` |
+
+Survival shortfall uses length directly, including time-limit episodes. Reaching the
+configured horizon gives zero shortfall even if the episode later ends in a fall.
+Return shortfall uses the wrapper's raw, full-episode `fas_ep_return`, before PPO
+reward normalization. Targets/scales stay fixed throughout training; they are not
+normalized against the current batch. Hopper and walker2d provide survival horizons
+of 300 and 500; halfcheetah provides return target and scale of 4000. Other task/metric
+combinations require explicit values. These are initial settings, not tuned results.
+
+Example runs (same alpha, beta, seed and budget as the binary baseline):
+
+```bash
+bash scripts/fas/finetune.sh hopper-v2 fas 0 fas.alpha=3 fas.beta=0.9 \
+  fas.failure.metric=survival_shortfall method=fas_survival
+bash scripts/fas/finetune.sh walker2d-v2 fas 0 fas.alpha=3 fas.beta=0.9 \
+  fas.failure.metric=survival_shortfall method=fas_survival
+bash scripts/fas/finetune.sh halfcheetah-v2 fas 0 fas.alpha=3 fas.beta=0.9 \
+  fas.failure.metric=return_shortfall method=fas_return
+```
+
+The `method` override gives each metric a distinct run/checkpoint name. If W&B is
+configured, also override `wandb.run` to label the metric there. For return shortfall
+on another task, set both `fas.failure.return_target` and `fas.failure.return_scale`.
+
+Evaluation success, success-rate plots, and successful-trajectory collection retain
+`fas.success`; continuous severity never replaces the binary evaluation criterion.
+New `fas/{train,eval}/failure_severity` and `balanced_failure_severity` logs distinguish
+the sampling signal from success. History records each episode's `failure` and
+`failure_config`; checkpoints record `fas_failure`. Keep the same failure config if
+restoring sampler scores. Old configs without a failure block still use binary.
+Continuous metrics cannot be paired with `frontier` or `failure_floor`, since those
+rules interpret one minus the EMA as a success probability. Use `fas.score=failure`
+for the metric ablation; progress-based rules can also operate on severity changes.
+
+CPU-only metric checks (NumPy + standard library):
+`python -m unittest discover -s tests -p test_failure_metrics.py -v`.
+Agent/config regression checks on a machine with the training dependencies:
+`python -m pytest tests/test_fas.py -q`. Full experiments require new training runs;
+no performance results for the continuous metrics are claimed here.
+
 ## Setup (Linux + NVIDIA GPU; MuJoCo/mujoco_py does not work on Apple Silicon)
 
 **Install:** run `bash scripts/fas/setup_linux.sh [ROOT]`.

@@ -332,7 +332,10 @@ class FakeVenv:
         return [(None, True)] * self.n_envs
 
 
-def test_fas_agent_hooks(tmp_path):
+@pytest.mark.parametrize("metric,expected_failure", [
+    ("binary", 1.0), ("survival_shortfall", 0.9), ("return_shortfall", 0.99),
+])
+def test_fas_agent_hooks(tmp_path, monkeypatch, metric, expected_failure):
     pytest.importorskip("torch")
     from agent.finetune.train_ppo_diffusion_fas_agent import TrainPPODiffusionFASAgent
 
@@ -342,13 +345,18 @@ def test_fas_agent_hooks(tmp_path):
     a.n_envs = 4
     a.venv = FakeVenv(4)
     a.sampler = FailureAwareSampler(6, alpha=1.0, beta=1.0, delta=0.01, ema_rate=1.0)
+    a.failure_config = {"metric": metric, "horizon": 100,
+                        "return_target": 100, "return_scale": 100}
     a.fas_update_from = {"eval", "train"}
     a.success_criterion, a.success_return_threshold, a.success_min_steps = "survive", None, None
     a.eval_schedule_len = 3
     a._eval_offset = 0
     a._episodes, a._probs, a.fas_history = [], a.sampler.probs(), []
     a.fas_history_path = str(tmp_path / "fas_history.pkl")
-    a.use_wandb, a.itr = False, 0
+    logged = []
+    monkeypatch.setattr("agent.finetune.train_ppo_diffusion_fas_agent.wandb.log",
+                        lambda stats, **kwargs: logged.append(stats))
+    a.use_wandb, a.itr = True, 0
     a.save_success_trajs, a._prev_eval = False, False
 
     a.on_iteration_start(eval_mode=True)
@@ -363,12 +371,24 @@ def test_fas_agent_hooks(tmp_path):
     a.on_env_step(0, [info(c, c == 5) for c in range(4)], None, True)
     a.on_env_step(1, [info(4, False), info(5, True), {}, {}], None, True)
     a.on_rollout_end(eval_mode=True)
-    assert a.sampler.scores[5] == 1.0 and a.sampler.scores[0] == 0.0
+    assert a.sampler.scores[5] == pytest.approx(expected_failure)
+    assert a.fas_history[0]["success"].sum() == 5  # binary evaluation, regardless of metric
+    assert logged[0]["fas/eval/success_rate"] == pytest.approx(5 / 6)
+    assert logged[0]["fas/eval/balanced_success"] == pytest.approx(5 / 6)
+    expected_mean = 1 / 6 if metric == "binary" else expected_failure
+    assert logged[0]["fas/eval/failure_severity"] == pytest.approx(expected_mean)
+    if metric == "binary":
+        assert a.sampler.scores[0] == 0.0
+    else:
+        assert a.sampler.scores[0] == pytest.approx(expected_failure)
 
     a.itr = 1
     a.on_iteration_start(eval_mode=False)
     assert all(len(s) == 0 for s in a.venv.schedules)  # eval schedule cleared
-    assert a.venv.probs.argmax() == 5 and a.venv.probs[5] > 0.9
+    if metric == "binary":
+        assert a.venv.probs.argmax() == 5 and a.venv.probs[5] > 0.9
+    else:
+        np.testing.assert_allclose(a.venv.probs, np.full(6, 1 / 6))
 
     with open(a.fas_history_path, "rb") as f:
         hist = pickle.load(f)
@@ -386,6 +406,7 @@ def test_fas_agent_saves_success_trajs(tmp_path):
     a.cond_space = ConditionSpace({"mass_scale": [1.0, 1.5]})
     a.n_conditions, a.n_envs, a.venv = 2, E, FakeVenv(E)
     a.sampler = FailureAwareSampler(2, beta=0.0)
+    a.failure_config = {"metric": "binary"}
     a.fas_update_from = {"eval", "train"}
     a.success_criterion, a.success_return_threshold, a.success_min_steps = "survive_steps", None, 3
     a.eval_schedule_len, a._eval_offset = 2, 0
