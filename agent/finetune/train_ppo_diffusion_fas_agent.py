@@ -8,8 +8,8 @@ Per iteration:
   * train iteration -> envs sample conditions from p(c) (Eq. 2) at every reset
   * eval iteration  -> envs follow a round-robin schedule so all bins are covered,
                        using the deterministic (DDIM) policy, as in upstream DPPO eval
-  * finished episodes (cond, return, terminated) are turned into binary success and
-    used to update the EMA failure score s_c (Eq. 1) from the sources in fas.update_from
+  * finished episodes update the EMA failure severity s_c from fas.update_from;
+    binary success remains the evaluation and successful-trajectory criterion
 
 Requires the `mujoco_disturbance` (gym) or `robomimic_placement` (robomimic) env wrapper.
 """
@@ -24,7 +24,7 @@ import wandb
 from omegaconf import OmegaConf
 
 from agent.finetune.train_ppo_diffusion_agent import TrainPPODiffusionAgent
-from util.fas import ConditionSpace, FailureAwareSampler, condition_wrapper_name, episode_success
+from util.fas import ConditionSpace, FailureAwareSampler, condition_wrapper_name, episode_success, episode_failure
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +63,13 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
             target_end=fas_cfg.get("target_end", None),
             target_anneal=fas_cfg.get("target_anneal", 0.0),
         )
+        self.failure_config = dict(fas_cfg.get("failure", {"metric": "binary"}))
+        # Validate before collecting rollouts. Frontier/success-floor scores require
+        # actual success probabilities, not one minus a continuous severity.
+        episode_failure([], [], [], **self.failure_config)
+        if (self.failure_config.get("metric", "binary") != "binary"
+                and self.sampler.score in ("frontier", "failure_floor")):
+            raise ValueError("frontier and failure_floor scores require fas.failure.metric=binary")
         self.fas_update_from = set(fas_cfg.get("update_from", ["eval", "train"]))
         assert self.fas_update_from <= {"eval", "train"}, self.fas_update_from
         self.success_criterion = fas_cfg.success.criterion
@@ -88,7 +95,7 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
             os.makedirs(self.traj_dir, exist_ok=True)
         log.info(
             f"FAS: {self.n_conditions} condition bins over {self.cond_space.names}, "
-            f"score={self.sampler.score} alpha={self.sampler.alpha} beta={self.sampler.beta} delta={self.sampler.delta} "
+            f"failure={self.failure_config} score={self.sampler.score} alpha={self.sampler.alpha} beta={self.sampler.beta} delta={self.sampler.delta} "
             f"ema_rate={self.sampler.ema_rate} update_from={sorted(self.fas_update_from)}"
         )
 
@@ -199,11 +206,13 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
             ep_len=length, min_steps=self.success_min_steps, env_success=env_succ,
         ).astype(float)
 
+        failure = episode_failure(success, ret, length, **self.failure_config)
+        # Evaluation stays binary even when sampling uses continuous severity.
+        batch_succ = 1.0 - FailureAwareSampler(self.n_conditions).update(cond, success)
         if source in self.fas_update_from:
-            batch_fail = self.sampler.update(cond, success)
+            batch_fail = self.sampler.update(cond, failures=failure)
         else:
-            batch_fail = FailureAwareSampler(self.n_conditions).update(cond, success)
-        batch_succ = 1.0 - batch_fail  # nan for bins without data
+            batch_fail = FailureAwareSampler(self.n_conditions).update(cond, failures=failure)
         covered = ~np.isnan(batch_succ)
         p = self._probs
         entropy = -np.sum(p * np.log(p + 1e-12)) / np.log(self.n_conditions)
@@ -211,6 +220,8 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
         stats = {
             f"fas/{source}/num_episodes": len(cond),
             f"fas/{source}/success_rate": float(success.mean()),
+            f"fas/{source}/failure_severity": float(failure.mean()),
+            f"fas/{source}/balanced_failure_severity": float(np.nanmean(batch_fail)),
             f"fas/{source}/balanced_success": float(np.nanmean(batch_succ)),
             f"fas/{source}/worst_bin_success": float(np.nanmin(batch_succ)),
             f"fas/{source}/bins_covered": int(covered.sum()),
@@ -244,6 +255,8 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
                 "values": self.sampler.values.copy(),
                 "cond": cond,
                 "success": success,
+                "failure": failure,
+                "failure_config": self.failure_config.copy(),
                 "return": ret,
                 "len": length,
                 "terminated": term,
@@ -264,7 +277,8 @@ class TrainPPODiffusionFASAgent(TrainPPODiffusionAgent):
         data = {
             "itr": self.itr,
             "model": self.model.state_dict(),
-            # tensors/floats only, so torch.load(weights_only=True) still works
+            # Built-in config types and tensors support torch.load(weights_only=True).
+            "fas_failure": self.failure_config.copy(),
             "fas_sampler": {
                 k: torch.as_tensor(v) if isinstance(v, np.ndarray) else v
                 for k, v in self.sampler.state_dict().items()
