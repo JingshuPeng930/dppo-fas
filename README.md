@@ -120,8 +120,35 @@ for the metric ablation; progress-based rules can also operate on severity chang
 CPU-only metric checks (NumPy + standard library):
 `python -m unittest discover -s tests -p test_failure_metrics.py -v`.
 Agent/config regression checks on a machine with the training dependencies:
-`python -m pytest tests/test_fas.py -q`. Full experiments require new training runs;
-no performance results for the continuous metrics are claimed here.
+`python -m pytest tests/test_fas.py -q`.
+
+#### Failure-metric learning curves
+
+Regenerate the report figure locally (NumPy + Matplotlib; no GPU required):
+
+```bash
+python scripts/fas/plot_failure_metrics.py
+```
+
+The script reads `figs/failure_metrics_curves.json` and writes
+`figs/fig_failure_metrics.{pdf,png,svg}` plus `figs/failure_metrics_curves.csv`.
+Use `--data PATH` and `--out-dir DIR` to select other input/output locations.
+The JSON records per-seed curves and original run paths for provenance; those paths
+are metadata and do not need to exist to reproduce the figure.
+
+All three methods in each panel use the same completed seed IDs: 0–1 for walker2d,
+0–2 for hopper and halfcheetah. The unfinished walker2d seed 2 is excluded from this
+fixed report snapshot. Lines show mean balanced binary success; shading shows
+sample standard deviation across seeds (ddof=1), clipped to [0, 1]. Continuous FAS
+uses survival shortfall on walker2d/hopper and return shortfall on halfcheetah.
+The x-axis includes scheduled evaluation rollouts to match the 16M-interaction
+budget; stored `steps` instead counts training interactions only. Curves end at the
+last scheduled evaluation (iteration 190), not the separately evaluated final
+checkpoint at iteration 199.
+
+`scripts/fas/extract_failure_metrics_curves.py` documents the optional extraction
+from the original GPU server. It needs that server's histories, NumPy, and PyYAML;
+regenerating the bundled figure needs only the plotting script and JSON.
 
 ## Setup (Linux + NVIDIA GPU; MuJoCo/mujoco_py does not work on Apple Silicon)
 
